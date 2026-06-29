@@ -1,0 +1,25 @@
+.env
+.venv/
+*.log
+.idea/
+__pycache__/
+*.pyc
+
+# CI/CD 产物
+validation_report.json
+validation_report.txt
+unit_test_report.json
+unit_test_report.txt
+integration_test_report.json
+integration_test_report.txt
+deployment_report.json
+
+# 大数据文件 (不纳入版本管理)
+price.csv
+
+# OSS 断点续传
+oss_resume_record/
+
+# 可视化产物 (CI 自动生成)
+cpi_trend.png
+price_index_trend.png

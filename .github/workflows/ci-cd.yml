@@ -1,0 +1,240 @@
+name: CI/CD 电商数据管道
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:      # 允许手动触发
+    inputs:
+      deploy_to_prod:
+        description: '是否部署到生产环境'
+        type: boolean
+        default: false
+
+env:
+  PYTHON_VERSION: '3.12'
+  # OSS 配置 (通过 GitHub Secrets 注入)
+  OSS_ENDPOINT: 'oss-cn-hangzhou.aliyuncs.com'
+  OSS_BUCKET: 'ecommerce-ods-lake'
+  OSS_TEST_PREFIX: 'ods/ecommerce_ci_test'
+  OSS_PROD_PREFIX: 'ods/ecommerce_data'
+  # ClickHouse 配置
+  CLICKHOUSE_HOST: 'cc-bp1x22hcbrhc778f1.public.clickhouse.ads.aliyuncs.com'
+  CLICKHOUSE_PORT: '8123'
+  CLICKHOUSE_USER: 'root'
+  # 测试用表前缀 (避免污染生产表)
+  TEST_TABLE_PREFIX: 'ci_test_'
+
+jobs:
+  # ============================================================
+  # Stage 1: 数据格式校验与字段类型转换
+  # ============================================================
+  data-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@v4
+
+      - name: 🐍 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 📦 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 🔍 数据格式校验与字段类型转换
+        run: python .github/scripts/validate_data.py
+        env:
+          CATEGORY_FILE: category.csv
+          PRODUCT_FILE: product.csv
+
+      - name: 📊 上传校验报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report
+          path: |
+            validation_report.json
+            validation_report.txt
+          retention-days: 7
+
+  # ============================================================
+  # Stage 2: 单元测试
+  # ============================================================
+  unit-tests:
+    needs: data-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@v4
+
+      - name: 🐍 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 📦 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 🧪 运行单元测试 (小规模CSV上传OSS验证SQL正确性)
+        run: python .github/scripts/unit_tests.py
+        env:
+          OSS_AK: ${{ secrets.OSS_AK }}
+          OSS_SK: ${{ secrets.OSS_SK }}
+          CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+
+      - name: 📊 上传单元测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: |
+            unit_test_report.json
+            unit_test_report.txt
+          retention-days: 7
+
+  # ============================================================
+  # Stage 3: 集成测试
+  # ============================================================
+  integration-tests:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@v4
+
+      - name: 🐍 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 📦 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 🔗 运行集成测试 (端到端: 生成→OSS→ClickHouse ELT→查询验证)
+        run: python .github/scripts/integration_tests.py
+        env:
+          OSS_AK: ${{ secrets.OSS_AK }}
+          OSS_SK: ${{ secrets.OSS_SK }}
+          CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+
+      - name: 📊 上传集成测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-report
+          path: |
+            integration_test_report.json
+            integration_test_report.txt
+          retention-days: 7
+
+  # ============================================================
+  # Stage 4: 自动部署至 ClickHouse 与可视化服务
+  # ============================================================
+  deploy:
+    needs: integration-tests
+    # 仅在推送到主分支 或 手动触发且勾选部署时运行
+    if: |
+      (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_to_prod)
+    runs-on: ubuntu-latest
+    environment: production  # GitHub 环境保护，可设置审批者
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@v4
+
+      - name: 🐍 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 📦 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 🗄️ 生成数据 (如果 price.csv 不存在)
+        run: |
+          if [ ! -f price.csv ]; then
+            echo "📊 price.csv 不存在，生成测试数据..."
+            python -c "
+import numpy as np
+import pandas as pd
+from datetime import datetime, timedelta
+import random, os
+
+categories = pd.DataFrame({
+    'category_id': ['C01','C02','C03'],
+    'category_name': ['手机数码','电脑办公','家用电器']
+})
+categories.to_csv('category.csv', index=False)
+
+products = []
+base_prices = {}
+for i in range(1, 101):
+    pid = f'P{i:04d}'
+    cid = random.choice(['C01','C02','C03'])
+    bp = random.randint(500, 15000)
+    products.append([pid, cid, f'产品_{i}'])
+    base_prices[pid] = bp
+pd.DataFrame(products, columns=['product_id','category_id','product_name']).to_csv('product.csv', index=False)
+
+start = datetime(2026,6,1)
+with open('price.csv','w') as f:
+    f.write('date,product_id,price,sales\n')
+total = 0
+for d in range(30):
+    cd = (start+timedelta(days=d)).strftime('%Y-%m-%d')
+    for _ in range(random.randint(1000,2000)):
+        pid = random.choice(list(base_prices.keys()))
+        bp = base_prices[pid]
+        price = round(np.random.normal(bp, bp*0.1), 2)
+        sales = int(np.random.choice([1,1,1,2,3]))
+        f.write(f'{cd},{pid},{price},{sales}\n')
+        total += 1
+print(f'生成了 {total} 条测试数据')
+"
+          else
+            echo "✅ price.csv 已存在，跳过生成"
+          fi
+        shell: bash
+
+      - name: ☁️ 上传数据至阿里云 OSS 数据湖
+        run: python .github/scripts/deploy.py --step upload
+        env:
+          OSS_AK: ${{ secrets.OSS_AK }}
+          OSS_SK: ${{ secrets.OSS_SK }}
+
+      - name: 🏗️ 执行 ClickHouse ELT 流水线
+        run: python .github/scripts/deploy.py --step elt
+        env:
+          OSS_AK: ${{ secrets.OSS_AK }}
+          OSS_SK: ${{ secrets.OSS_SK }}
+          CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+
+      - name: 📈 生成可视化图表
+        run: python .github/scripts/deploy.py --step visualize
+        env:
+          CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+
+      - name: 📊 上传可视化产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: visualization-output
+          path: |
+            cpi_trend.png
+            deployment_report.json
+          retention-days: 30
+
+      - name: ✅ 部署完成通知
+        run: |
+          echo "============================================"
+          echo "🎉 部署成功！"
+          echo "  - OSS 数据湖: oss://$OSS_BUCKET/$OSS_PROD_PREFIX/"
+          echo "  - ClickHouse: $CLICKHOUSE_HOST"
+          echo "  - 可视化图表已生成: cpi_trend.png"
+          echo "============================================"
